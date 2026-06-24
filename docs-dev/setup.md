@@ -138,11 +138,11 @@ To introspect the Access Token from the Authorization Server, the ICT Endpoint m
  4. As Username, insert `ict_endpoint`.
  5. As Password, paste the Client secret.
  6. Generate the Basic Auth header and copy the header value (e.g., `Basic aWN0X2VuZHBvaW50OjhjOHY2aGRhZ3c5ZXRTOFVMYVdVZ1dhT2ZUNWpKTzNa`).
- 7. Paste this value to the [`/.env`](../.env) file in the `ICT_CREDENTIALS` variable
+ 7. Paste this value to the [`/.env`](../.env) file in the `INTROSPECTION_CREDENTIALS` variable.
  
  Example:
  ```bash
- ICT_CREDENTIALS="Basic aWN0X2VuZHBvaW50OjhjOHY2aGRhZ3c5ZXRTOFVMYVdVZ1dhT2ZUNWpKTzNa"`
+ INTROSPECTION_CREDENTIALS="Basic aWN0X2VuZHBvaW50OjhjOHY2aGRhZ3c5ZXRTOFVMYVdVZ1dhT2ZUNWpKTzNa"
 ```
 
 
