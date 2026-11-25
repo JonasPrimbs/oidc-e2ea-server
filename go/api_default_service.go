@@ -32,6 +32,9 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+// upstreamHTTPClient bounds outbound Keycloak requests so hung upstreams do not leak goroutines.
+var upstreamHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
 // DefaultAPIService is a service that implements the logic for the DefaultAPIServicer
 // This service should implement the business logic for every endpoint for the DefaultAPI API.
 // Include any external packages or services that will be required by this service.
@@ -85,20 +88,53 @@ func (s *DefaultAPIService) TokenRequest(ctx context.Context, postForm url.Value
 			"DPoP proof header is required for ICT token exchange",
 		), nil
 	}
-	if _, err := validateDPoPProof(dpop, subjectJkt, requestURL); err != nil {
+	_, confirmedJWK, err := validateDPoPProof(dpop, subjectJkt, requestURL)
+	if err != nil {
 		return oauthError(http.StatusBadRequest, "invalid_dpop_proof", err.Error()), nil
 	}
 	introspection.Cnf.Jkt = subjectJkt
-	userInfo := userInfoFromIntrospection(introspection)
+	enrichFromAccessToken(introspection, subjectToken)
 
-	ctxClaims, errResp := resolveCtxClaims(cfg, introspection)
+	azp := introspection.authorizedParty()
+	if azp == "" {
+		return oauthError(http.StatusBadRequest, "invalid_token", "subject_token is missing authorized party (azp/client_id)"), nil
+	}
+	requestedCtx := ""
+	if postForm != nil {
+		requestedCtx = strings.TrimSpace(postForm.Get("ctx"))
+	}
+	ctxClaims, errResp := resolveCtxClaims(cfg, introspection, requestedCtx)
 	if errResp != nil {
 		return *errResp, nil
 	}
 
+	if formClient := strings.TrimSpace(clientId); formClient != "" && formClient != azp {
+		return oauthError(http.StatusBadRequest, "invalid_request", "client_id does not match the subject token authorized party"), nil
+	}
+	if strings.TrimSpace(audience) != "" && strings.TrimSpace(resource) != "" && strings.TrimSpace(audience) != strings.TrimSpace(resource) {
+		return oauthError(http.StatusBadRequest, "invalid_request", "audience and resource must match when both are set"), nil
+	}
+	service := isServiceClient(cfg, azp)
+	aud, errResp := resolveAudience(cfg, azp, audience, resource, service)
+	if errResp != nil {
+		return *errResp, nil
+	}
+	var userInfo map[string]interface{}
+	if service {
+		introspection.Sub, errResp = resolveServerInstanceID(cfg, azp, serverInstanceRequest(postForm, introspection))
+		if errResp != nil {
+			return *errResp, nil
+		}
+	} else {
+		if strings.TrimSpace(introspection.Sub) == "" {
+			return oauthError(http.StatusBadRequest, "invalid_token", "subject_token is missing sub"), nil
+		}
+		userInfo = userInfoFromIntrospection(introspection)
+	}
+
 	issuedAt := time.Now().UTC()
 	expiresAt := issuedAt.Add(time.Duration(cfg.TokenPeriod) * time.Second)
-	ict, err := issueICT(cfg, clientId, introspection, userInfo, ctxClaims, issuedAt, expiresAt)
+	ict, err := issueICT(cfg, azp, aud, introspection, confirmedJWK, userInfo, ctxClaims, issuedAt, expiresAt)
 	if err != nil {
 		return Response(http.StatusInternalServerError, ErrorStatus{
 			Error:            "server_error",
@@ -119,7 +155,7 @@ func (s *DefaultAPIService) TokenRequest(ctx context.Context, postForm url.Value
 		DpopJkt:            introspection.Cnf.Jkt,
 		IssuedTokenType:    "urn:ietf:params:oauth:token-type:ic_token",
 		RequestedTokenType: "urn:ietf:params:oauth:token-type:ic_token",
-		ClientId:           clientId,
+		ClientId:           azp,
 	}), nil
 }
 
@@ -277,7 +313,7 @@ func introspectToken(ctx context.Context, cfg *AppConfiguration, token string) (
 		req.Header.Set("Authorization", credentials)
 	}
 
-	httpResp, err := http.DefaultClient.Do(req)
+	httpResp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		resp := Response(http.StatusInternalServerError, ErrorStatus{
 			Error:            "server_error",
@@ -365,13 +401,14 @@ func init() {
 	}()
 }
 
-func validateDPoPProof(raw string, expectedJKT string, expectedHTU string) (*dpopProofClaims, error) {
+func validateDPoPProof(raw string, expectedJKT string, expectedHTU string) (*dpopProofClaims, map[string]interface{}, error) {
 	parser := jwt.NewParser(
 		jwt.WithValidMethods([]string{"ES256", "ES384", "ES512", "RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "EdDSA"}),
 		jwt.WithIssuedAt(),
 		jwt.WithLeeway(10*time.Second),
 	)
 
+	var confirmedJWK map[string]interface{}
 	claims := &dpopProofClaims{}
 	token, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (interface{}, error) {
 		// The typ JOSE header MUST be "dpop+jwt"
@@ -391,25 +428,28 @@ func validateDPoPProof(raw string, expectedJKT string, expectedHTU string) (*dpo
 		if err != nil {
 			return nil, err
 		}
-		if expectedJKT != "" {
-			thumbprint, err := jwkThumbprint(jwk)
-			if err != nil {
-				return nil, err
-			}
-			if thumbprint != expectedJKT {
-				return nil, errors.New("dpop proof does not match subject token binding")
-			}
+		thumbprint, err := jwkThumbprint(jwk)
+		if err != nil {
+			return nil, err
 		}
+		if expectedJKT != "" && thumbprint != expectedJKT {
+			return nil, errors.New("dpop proof does not match subject token binding")
+		}
+		sanitized, err := sanitizePublicJWK(jwk, thumbprint)
+		if err != nil {
+			return nil, err
+		}
+		confirmedJWK = sanitized
 		return pub, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if !token.Valid {
-		return nil, errors.New("invalid dpop proof")
+	if !token.Valid || confirmedJWK == nil {
+		return nil, nil, errors.New("invalid dpop proof")
 	}
 	if !strings.EqualFold(claims.HTM, http.MethodPost) {
-		return nil, errors.New("invalid htm claim in dpop proof")
+		return nil, nil, errors.New("invalid htm claim in dpop proof")
 	}
 	// htu MUST match the target URI of the HTTP request
 	if expectedHTU != "" {
@@ -417,21 +457,21 @@ func validateDPoPProof(raw string, expectedJKT string, expectedHTU string) (*dpo
 			strings.TrimRight(claims.HTU, "/"),
 			strings.TrimRight(expectedHTU, "/"),
 		) {
-			return nil, fmt.Errorf("invalid htu claim: got %q, expected %q", claims.HTU, expectedHTU)
+			return nil, nil, fmt.Errorf("invalid htu claim: got %q, expected %q", claims.HTU, expectedHTU)
 		}
 	}
 	if claims.JTI == "" {
-		return nil, errors.New("missing jti claim in dpop proof")
+		return nil, nil, errors.New("missing jti claim in dpop proof")
 	}
 	if claims.IssuedAt == nil || time.Since(claims.IssuedAt.Time) > dpopProofMaxAge {
-		return nil, errors.New("dpop proof is stale")
+		return nil, nil, errors.New("dpop proof is stale")
 	}
 	// Reject replayed DPoP proofs by checking the jti uniqueness
 	expiresAt := claims.IssuedAt.Time.Add(dpopProofMaxAge)
 	if _, alreadySeen := dpopJTICache.LoadOrStore(claims.JTI, jtiEntry{expiresAt: expiresAt}); alreadySeen {
-		return nil, errors.New("dpop proof jti has already been used (replay attack)")
+		return nil, nil, errors.New("dpop proof jti has already been used (replay attack)")
 	}
-	return claims, nil
+	return claims, confirmedJWK, nil
 }
 
 // Maps introspection fields into ICT claim inputs
@@ -442,7 +482,7 @@ func (r *introspectionResponse) authorizedParty() string {
 	return strings.TrimSpace(r.ClientID)
 }
 
-func resolveCtxClaims(cfg *AppConfiguration, introspection *introspectionResponse) ([]string, *ImplResponse) {
+func resolveCtxClaims(cfg *AppConfiguration, introspection *introspectionResponse, requestedCtx string) ([]string, *ImplResponse) {
 	if len(cfg.AthCtx) == 0 {
 		return nil, nil
 	}
@@ -456,7 +496,39 @@ func resolveCtxClaims(cfg *AppConfiguration, introspection *introspectionRespons
 		resp := oauthError(http.StatusForbidden, "invalid_client", fmt.Sprintf("no ctx mapping configured for authorized party %q", azp))
 		return nil, &resp
 	}
-	return ctxClaims, nil
+	requestedCtx = strings.TrimSpace(requestedCtx)
+	if requestedCtx == "" {
+		return ctxClaims, nil
+	}
+	parts := strings.FieldsFunc(requestedCtx, func(r rune) bool {
+		return r == ' ' || r == ',' || r == '\t'
+	})
+	narrowed := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		if !containsString(ctxClaims, part) {
+			resp := oauthError(http.StatusForbidden, "invalid_target", fmt.Sprintf("ctx %q is not allowed for authorized party %q", part, azp))
+			return nil, &resp
+		}
+		if _, dup := seen[part]; !dup {
+			seen[part] = struct{}{}
+			narrowed = append(narrowed, part)
+		}
+	}
+	return narrowed, nil
+}
+
+// allowedUserIdentityClaims restricts the optional user claims copied into Client ICTs
+// so internal Keycloak access-token metadata (typ, realm_access, sid, jti, etc.) is never leaked.
+var allowedUserIdentityClaims = map[string]struct{}{
+	"name":               {},
+	"email":              {},
+	"email_verified":     {},
+	"given_name":         {},
+	"family_name":        {},
+	"preferred_username": {},
+	"picture":            {},
+	"locale":             {},
 }
 
 func userInfoFromIntrospection(introspection *introspectionResponse) map[string]interface{} {
@@ -468,7 +540,9 @@ func userInfoFromIntrospection(introspection *introspectionResponse) map[string]
 		userInfo["preferred_username"] = introspection.Username
 	}
 	for key, value := range introspection.Extra {
-		userInfo[key] = value
+		if _, allowed := allowedUserIdentityClaims[key]; allowed {
+			userInfo[key] = value
+		}
 	}
 	return userInfo
 }
@@ -484,7 +558,7 @@ func fetchUserInfo(ctx context.Context, cfg *AppConfiguration, subjectToken stri
 	}
 	req.Header.Set("Authorization", "Bearer "+subjectToken)
 
-	httpResp, err := http.DefaultClient.Do(req)
+	httpResp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		resp := Response(http.StatusInternalServerError, ErrorStatus{
 			Error:            "server_error",
@@ -521,10 +595,17 @@ func fetchUserInfo(ctx context.Context, cfg *AppConfiguration, subjectToken stri
 	return payload, nil
 }
 
-func issueICT(cfg *AppConfiguration, clientID string, introspection *introspectionResponse, userInfo map[string]interface{}, ctxClaims []string, issuedAt time.Time, expiresAt time.Time) (string, error) {
+func issueICT(cfg *AppConfiguration, clientID string, aud string, introspection *introspectionResponse, confirmedJWK map[string]interface{}, userInfo map[string]interface{}, ctxClaims []string, issuedAt time.Time, expiresAt time.Time) (string, error) {
 	signingKey, err := loadSigningKey(cfg)
 	if err != nil {
 		return "", err
+	}
+	jti, err := randomICTJTI()
+	if err != nil {
+		return "", err
+	}
+	if len(confirmedJWK) == 0 {
+		return "", errors.New("confirmed public JWK is required for ICT cnf.jwk")
 	}
 
 	claims := jwt.MapClaims{
@@ -533,15 +614,16 @@ func issueICT(cfg *AppConfiguration, clientID string, introspection *introspecti
 		"iat": issuedAt.Unix(),
 		"nbf": issuedAt.Unix(),
 		"exp": expiresAt.Unix(),
+		"jti": jti,
 		"cnf": map[string]interface{}{
-			"jkt": introspection.Cnf.Jkt,
+			"jwk": confirmedJWK,
 		},
 	}
 	if clientID != "" {
-		claims["azp"] = clientID
+		claims["client_id"] = clientID
 	}
-	if introspection.ClientID != "" {
-		claims["client_id"] = introspection.ClientID
+	if aud != "" {
+		claims["aud"] = aud
 	}
 	if len(ctxClaims) > 0 {
 		claims["ctx"] = ctxClaims
@@ -611,7 +693,7 @@ func oauthError(code int, errCode string, description string) ImplResponse {
 }
 
 func doJSONRequest(req *http.Request) (ImplResponse, error) {
-	httpResp, err := http.DefaultClient.Do(req)
+	httpResp, err := upstreamHTTPClient.Do(req)
 	if err != nil {
 		return Response(http.StatusInternalServerError, ErrorStatus{
 			Error:            "server_error",
@@ -635,8 +717,11 @@ func publicKeyFromJWK(jwk map[string]interface{}) (interface{}, error) {
 	switch kty {
 	case "EC":
 		crv, _ := jwk["crv"].(string)
-		xStr, _ := jwk["x"].(string)
-		yStr, _ := jwk["y"].(string)
+		xStr, okX := jwk["x"].(string)
+		yStr, okY := jwk["y"].(string)
+		if !okX || !okY || strings.TrimSpace(xStr) == "" || strings.TrimSpace(yStr) == "" {
+			return nil, errors.New("ec jwk missing x or y coordinate")
+		}
 		xBytes, err := decodeBase64URLField(xStr)
 		if err != nil {
 			return nil, err
@@ -649,14 +734,22 @@ func publicKeyFromJWK(jwk map[string]interface{}) (interface{}, error) {
 		if err != nil {
 			return nil, err
 		}
+		x := new(big.Int).SetBytes(xBytes)
+		y := new(big.Int).SetBytes(yBytes)
+		if !curve.IsOnCurve(x, y) {
+			return nil, errors.New("ec jwk public key point is not on curve")
+		}
 		return &ecdsa.PublicKey{
 			Curve: curve,
-			X:     new(big.Int).SetBytes(xBytes),
-			Y:     new(big.Int).SetBytes(yBytes),
+			X:     x,
+			Y:     y,
 		}, nil
 	case "RSA":
-		nStr, _ := jwk["n"].(string)
-		eStr, _ := jwk["e"].(string)
+		nStr, okN := jwk["n"].(string)
+		eStr, okE := jwk["e"].(string)
+		if !okN || !okE || strings.TrimSpace(nStr) == "" || strings.TrimSpace(eStr) == "" {
+			return nil, errors.New("rsa jwk missing n or e parameter")
+		}
 		nBytes, err := decodeBase64URLField(nStr)
 		if err != nil {
 			return nil, err
@@ -669,6 +762,9 @@ func publicKeyFromJWK(jwk map[string]interface{}) (interface{}, error) {
 		for _, b := range eBytes {
 			e = e<<8 + int(b)
 		}
+		if len(nBytes) == 0 || e <= 1 {
+			return nil, errors.New("invalid rsa jwk modulus or exponent")
+		}
 		return &rsa.PublicKey{
 			N: new(big.Int).SetBytes(nBytes),
 			E: e,
@@ -678,10 +774,16 @@ func publicKeyFromJWK(jwk map[string]interface{}) (interface{}, error) {
 		if crv != "Ed25519" {
 			return nil, fmt.Errorf("unsupported OKP curve %q", crv)
 		}
-		xStr, _ := jwk["x"].(string)
+		xStr, okX := jwk["x"].(string)
+		if !okX || strings.TrimSpace(xStr) == "" {
+			return nil, errors.New("okp jwk missing x parameter")
+		}
 		xBytes, err := decodeBase64URLField(xStr)
 		if err != nil {
 			return nil, err
+		}
+		if len(xBytes) != ed25519.PublicKeySize {
+			return nil, fmt.Errorf("invalid Ed25519 public key length %d", len(xBytes))
 		}
 		return ed25519.PublicKey(xBytes), nil
 	default:
@@ -702,21 +804,100 @@ func trimJWKEncoding(s string) string {
 	return strings.TrimRight(strings.TrimSpace(s), "=")
 }
 
+func sanitizePublicJWK(jwk map[string]interface{}, fallbackKID string) (map[string]interface{}, error) {
+	kty, _ := jwk["kty"].(string)
+	kid, _ := jwk["kid"].(string)
+	kid = strings.TrimSpace(kid)
+	if kid == "" {
+		kid = fallbackKID
+	}
+	switch kty {
+	case "EC":
+		crv, okCrv := jwk["crv"].(string)
+		xRaw, okX := jwk["x"].(string)
+		yRaw, okY := jwk["y"].(string)
+		x := trimJWKEncoding(xRaw)
+		y := trimJWKEncoding(yRaw)
+		if !okCrv || !okX || !okY || crv == "" || x == "" || y == "" {
+			return nil, errors.New("ec jwk missing crv, x, or y")
+		}
+		out := map[string]interface{}{
+			"kty": "EC",
+			"crv": crv,
+			"x":   x,
+			"y":   y,
+		}
+		if kid != "" {
+			out["kid"] = kid
+		}
+		return out, nil
+	case "RSA":
+		nRaw, okN := jwk["n"].(string)
+		eRaw, okE := jwk["e"].(string)
+		n := trimJWKEncoding(nRaw)
+		e := trimJWKEncoding(eRaw)
+		if !okN || !okE || n == "" || e == "" {
+			return nil, errors.New("rsa jwk missing n or e")
+		}
+		out := map[string]interface{}{
+			"kty": "RSA",
+			"n":   n,
+			"e":   e,
+		}
+		if kid != "" {
+			out["kid"] = kid
+		}
+		return out, nil
+	case "OKP":
+		crv, okCrv := jwk["crv"].(string)
+		xRaw, okX := jwk["x"].(string)
+		x := trimJWKEncoding(xRaw)
+		if !okCrv || !okX || crv == "" || x == "" {
+			return nil, errors.New("okp jwk missing crv or x")
+		}
+		out := map[string]interface{}{
+			"kty": "OKP",
+			"crv": crv,
+			"x":   x,
+		}
+		if kid != "" {
+			out["kid"] = kid
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported jwk key type %q", kty)
+	}
+}
+
 func canonicalJWK(jwk map[string]interface{}) (string, error) {
 	kty, _ := jwk["kty"].(string)
 	switch kty {
 	case "EC":
-		crv, _ := jwk["crv"].(string)
-		x := trimJWKEncoding(jwk["x"].(string))
-		y := trimJWKEncoding(jwk["y"].(string))
+		crv, okCrv := jwk["crv"].(string)
+		xRaw, okX := jwk["x"].(string)
+		yRaw, okY := jwk["y"].(string)
+		x := trimJWKEncoding(xRaw)
+		y := trimJWKEncoding(yRaw)
+		if !okCrv || !okX || !okY || crv == "" || x == "" || y == "" {
+			return "", errors.New("ec jwk missing crv, x, or y")
+		}
 		return fmt.Sprintf("{\"crv\":\"%s\",\"kty\":\"EC\",\"x\":\"%s\",\"y\":\"%s\"}", crv, x, y), nil
 	case "RSA":
-		e := trimJWKEncoding(jwk["e"].(string))
-		n := trimJWKEncoding(jwk["n"].(string))
+		eRaw, okE := jwk["e"].(string)
+		nRaw, okN := jwk["n"].(string)
+		e := trimJWKEncoding(eRaw)
+		n := trimJWKEncoding(nRaw)
+		if !okE || !okN || e == "" || n == "" {
+			return "", errors.New("rsa jwk missing e or n")
+		}
 		return fmt.Sprintf("{\"e\":\"%s\",\"kty\":\"RSA\",\"n\":\"%s\"}", e, n), nil
 	case "OKP":
-		crv, _ := jwk["crv"].(string)
-		x := trimJWKEncoding(jwk["x"].(string))
+		crv, okCrv := jwk["crv"].(string)
+		xRaw, okX := jwk["x"].(string)
+		x := trimJWKEncoding(xRaw)
+		if !okCrv || !okX || crv == "" || x == "" {
+			return "", errors.New("okp jwk missing crv or x")
+		}
 		return fmt.Sprintf("{\"crv\":\"%s\",\"kty\":\"OKP\",\"x\":\"%s\"}", crv, x), nil
 	default:
 		return "", fmt.Errorf("unsupported jwk key type %q", kty)

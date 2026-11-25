@@ -47,5 +47,9 @@ func NewRouter(routers ...Router) *mux.Router {
 		}
 	}
 
+	jwksHandler := Logger(http.HandlerFunc(JWKSHandler), "JWKS")
+	router.Methods(http.MethodGet).Path("/jwks").Name("JWKS").Handler(jwksHandler)
+	router.Methods(http.MethodGet).Path("/.well-known/jwks.json").Name("JWKSWellKnown").Handler(jwksHandler)
+
 	return router
 }

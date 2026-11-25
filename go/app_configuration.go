@@ -19,17 +19,21 @@ import (
 )
 
 type AppConfiguration struct {
-	KeyFile               string
-	KeyID                 string
-	Issuer                string
-	IntrospectionEndpoint string
-	UserInfoEndpoint      string
-	TokenEndpoint         string
-	Algorithm             string
-	TokenPeriod           int
-	Port                  int
-	Listeners             []string
-	AthCtx map[string][]string
+	KeyFile                 string
+	KeyID                   string
+	Issuer                  string
+	IntrospectionEndpoint   string
+	UserInfoEndpoint        string
+	TokenEndpoint           string
+	Algorithm               string
+	TokenPeriod             int
+	Port                    int
+	Listeners               []string
+	AthCtx                  map[string][]string
+	ServiceClients          []string
+	ICTAudiences            map[string][]string
+	ServerInstanceIDs       map[string]string
+	ServerInstanceAllowlist map[string][]string
 }
 
 var Configuration *AppConfiguration
@@ -92,30 +96,93 @@ func LoadConfigurationFromEnv() (*AppConfiguration, error) {
 	if err != nil {
 		return nil, err
 	}
+	serviceClients, err := parseStringList(os.Getenv("SERVICE_CLIENTS"))
+	if err != nil {
+		return nil, err
+	}
+	ictAudiences, err := parseNamedStringListMap(os.Getenv("ICT_AUDIENCES"), "ICT_AUDIENCES")
+	if err != nil {
+		return nil, err
+	}
+	serverInstanceIDs, err := parseStringMap(os.Getenv("SERVER_INSTANCE_IDS"), "SERVER_INSTANCE_IDS")
+	if err != nil {
+		return nil, err
+	}
+	serverInstanceAllowlist, err := parseNamedStringListMap(os.Getenv("SERVER_INSTANCE_ALLOWLIST"), "SERVER_INSTANCE_ALLOWLIST")
+	if err != nil {
+		return nil, err
+	}
 
 	return &AppConfiguration{
-		KeyFile:               keyFile,
-		KeyID:                 keyID,
-		Issuer:                issuer,
-		IntrospectionEndpoint: introspectionEndpoint,
-		UserInfoEndpoint:      userInfoEndpoint,
-		TokenEndpoint:         tokenEndpoint,
-		Algorithm:             algorithm,
-		TokenPeriod:           tokenPeriod,
-		Port:                  port,
-		Listeners:             parseListeners(getEnvOrDefault("HOSTS", "0.0.0.0")),
-		AthCtx:                athCtx,
+		KeyFile:                 keyFile,
+		KeyID:                   keyID,
+		Issuer:                  issuer,
+		IntrospectionEndpoint:   introspectionEndpoint,
+		UserInfoEndpoint:        userInfoEndpoint,
+		TokenEndpoint:           tokenEndpoint,
+		Algorithm:               algorithm,
+		TokenPeriod:             tokenPeriod,
+		Port:                    port,
+		Listeners:               parseListeners(getEnvOrDefault("HOSTS", "0.0.0.0")),
+		AthCtx:                  athCtx,
+		ServiceClients:          serviceClients,
+		ICTAudiences:            ictAudiences,
+		ServerInstanceIDs:       serverInstanceIDs,
+		ServerInstanceAllowlist: serverInstanceAllowlist,
 	}, nil
 }
 
 func parseAthCtx(raw string) (map[string][]string, error) {
+	return parseNamedStringListMap(raw, "ATH_CTX")
+}
+
+func parseNamedStringListMap(raw, name string) (map[string][]string, error) {
+	parsed, err := parseStringListMap(raw)
+	if err != nil {
+		return nil, errors.New("invalid " + name + ": must be a JSON object mapping strings to string arrays")
+	}
+	return parsed, nil
+}
+
+func parseStringListMap(raw string) (map[string][]string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
 	}
 	var parsed map[string][]string
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return nil, errors.New("invalid ATH_CTX: must be JSON object mapping azp to string arrays")
+		return nil, errors.New("must be a JSON object mapping strings to string arrays")
+	}
+	return parsed, nil
+}
+
+func parseStringList(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var parsed []string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, errors.New("invalid SERVICE_CLIENTS: must be a JSON array of strings")
+	}
+	out := make([]string, 0, len(parsed))
+	for _, item := range parsed {
+		item = strings.TrimSpace(item)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out, nil
+}
+
+func parseStringMap(raw, name string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, errors.New("invalid " + name + ": must be a JSON object mapping strings to strings")
 	}
 	return parsed, nil
 }

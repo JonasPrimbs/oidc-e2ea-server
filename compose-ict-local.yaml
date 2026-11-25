@@ -1,0 +1,63 @@
+# Local Keycloak + OIDC^2 middleware.
+# Host ports: Keycloak http://localhost:18080 , middleware http://localhost:18082 .
+# Before first start, generate the local ES256 ICT signing key (ignored by git):
+#   mkdir -p keycloak/dev-keys
+#   openssl ecparam -name prime256v1 -genkey -noout -out keycloak/dev-keys/ict_es256.pem
+# Realm changes are imported only into an empty Keycloak datadir. Recreate after editing
+# keycloak/realms/oidc2.json:
+#   docker compose -f compose-ict-local.yaml down
+#   docker compose -f compose-ict-local.yaml up --build -d
+name: oidc2-ict-local
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.5.6}
+    command: ["start-dev", "--import-realm", "--http-port=8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:18080
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_ENABLED: "true"
+    ports:
+      - "18080:8080"
+    volumes:
+      - ./keycloak/realms:/opt/keycloak/data/import:ro
+
+  keycloak-bootstrap:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.5.6}
+    depends_on:
+      - keycloak
+    entrypoint: ["/bin/sh", "/bootstrap/bootstrap-introspect-roles.sh"]
+    environment:
+      KC_URL: http://keycloak:8080
+      KC_ADMIN_USER: admin
+      KC_ADMIN_PASSWORD: admin
+      KC_REALM: oidc2
+    volumes:
+      - ./keycloak/bootstrap-introspect-roles.sh:/bootstrap/bootstrap-introspect-roles.sh:ro
+
+  oidc2middleware:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      keycloak-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "18082:8080"
+    env_file:
+      - ./keycloak/local-ict.env
+    environment:
+      KEY_FILE: /secrets/ict_es256.pem
+      KEY_ID: ict-dev-es256
+      ALG: ES256
+      ISSUER: http://localhost:18080/realms/oidc2
+      TOKEN_ENDPOINT: http://keycloak:8080/realms/oidc2/protocol/openid-connect/token
+      INTROSPECTION_ENDPOINT: http://keycloak:8080/realms/oidc2/protocol/openid-connect/token/introspect
+      USERINFO_ENDPOINT: http://keycloak:8080/realms/oidc2/protocol/openid-connect/userinfo
+      TOKEN_PERIOD: "300"
+      PORT: "8080"
+      DPOP_MAX_AGE: "300"
+    volumes:
+      - ./keycloak/dev-keys:/secrets:ro
