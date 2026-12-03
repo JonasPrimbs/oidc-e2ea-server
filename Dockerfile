@@ -19,28 +19,30 @@ ENV GOOS=linux
 RUN go get -d -v ./...
 
 # Compile application to single binary file 'ict'
-RUN go build -a -ldflags '-linkmode external -extldflags "-static"' -o /go/src/ict
+RUN go build -a -ldflags '-linkmode external -extldflags "-static"' -o /go/src/oidc2middleware
 
 
 # Generate runtime container
-FROM scratch AS runtime
+FROM alpine:3.21 AS runtime
+
+RUN apk add --no-cache ca-certificates
 
 # Create working directory for binary
 WORKDIR /
 
 # Copy compiled binary from build container
-COPY --from=build /go/src/ict /ict
+COPY --from=build /go/src/oidc2middleware /bin/oidc2middleware
 
 # Set default configuration parameters
+ENV KEY_FILE="/run/secrets/private_key"
+ENV KEY_ID="1"
+ENV ISSUER="https://op.localhost/realms/oidc2"
 ENV ALG="ES256"
-ENV DEFAULT_TOKEN_PERIOD=3600
-ENV MAX_TOKEN_PERIOD=2592000
-ENV PORT=8080
-ENV DB_SQLITE_FILE="/config/db.sqlite"
-ENV CONTEXT_PREFIX="e2e_ctx_"
+ENV TOKEN_PERIOD="300"
+ENV PORT="8080"
 
 # Expose the configured TCP port
 EXPOSE ${PORT}/tcp
 
 # Define the binary as the entrypoint
-ENTRYPOINT ["/ict"]
+ENTRYPOINT ["/bin/oidc2middleware"]
